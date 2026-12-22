@@ -16,7 +16,7 @@ flowchart LR
   subgraph Server["Twiggy Server (Express + Node 24)"]
     AUTH["Auth & Eval Token API\n/api/auth/* & /api/eval/token"]
     CHAT["Genie Streaming Agent\nPOST /api/chat (SSE)"]
-    MCP["Remote MCP Server\n/mcp (Streamable HTTP, 14 tools)"]
+    MCP["Remote MCP Server\n/mcp (Streamable HTTP, 15 tools)"]
     REST["Commerce & Group REST API\n/api/restaurants, /cart, /orders, /groups"]
     SSE["Live SSE Streams\n/api/events/orders & /api/groups/:code/events"]
 
@@ -52,8 +52,8 @@ flowchart LR
 ## 2. Single Source of Truth (MCP + Genie + REST)
 
 - **Shared Domain Layer (`server/services/commerce.ts` & `server/services/groupOrders.ts`)**: All search, distance-based ETA calculation, single-user and collaborative group cart mutations, proportional bill splitting, preview/confirmation generation, order placement, tracking, and cancellation live in shared service modules.
-- **Per-User MCP Server (`server/mcp/server.ts`)**: Exposes the official `@modelcontextprotocol/sdk` `McpServer` over **Streamable HTTP** at `/mcp`. Every request requires `Authorization: Bearer <token>`, which resolves the authenticated user from SQLite. Sessions (`mcp-session-id`) are pinned to the owning `user_id` so cross-user access is impossible. Stateless JSON-RPC fallback is also supported for clients that omit session initialization.
-- **Genie Agent (`server/agent/genie.ts`)**: Connects to the exact same `createTwiggyMcpServer(user.id)` instance via the MCP SDK's `Client` + `InMemoryTransport`, invoking the exact same 14 typed MCP tools (`search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `update_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`, plus group order tools `create_group_order`, `view_group_order`, `add_group_item`, `preview_group_order`, `place_group_order`).
+- **Per-User MCP Server (`server/mcp/server.ts`)**: Exposes the official `@modelcontextprotocol/sdk` `McpServer` over **Streamable HTTP** at `/mcp`. Every request requires `Authorization: Bearer <token>`, which resolves the authenticated user from SQLite. Sessions (`mcp-session-id`) are pinned to the owning `user_id` (making cross-user access impossible) with automatic 2-hour idle session eviction. Stateless JSON-RPC fallback is also supported for clients that omit session initialization.
+- **Genie Agent (`server/agent/genie.ts`)**: Connects to the exact same `createTwiggyMcpServer(user.id)` instance via the MCP SDK's `Client` + `InMemoryTransport`, invoking the exact same 15 typed MCP tools (`get_profile`, `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `update_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`, plus group order tools `create_group_order`, `view_group_order`, `add_group_item`, `preview_group_order`, `place_group_order`).
 
 ## 3. Data Model (`server/db/database.ts`)
 
@@ -119,8 +119,10 @@ Genie follows an explicit 3-way routing policy grounded in both tool state (`vie
 2. **Refuse + suggest safe alternatives (no unsafe cart mutations)** when the requested dish or cuisine violates the user's diet or allergen profile (e.g., *"prawn curry"* with `shellfish` allergy, *"egg fried rice"* with `egg` allergy, or *"chinese food"* with `soy` allergy where 0 Chinese dishes are soy-free).
 3. **Act immediately (`search` → `add_to_cart` → `preview_order`) and pause for explicit `"yes"`** when the user provides clear constraints or edits an existing cart (*"spicy under 300 in 30 min"*, *"light jain lunch"*, *"swap paneer for something less spicy"*). Genie still never calls `place_order` until the user explicitly confirms in a follow-up turn.
 
-### Agent Loop Safeguards (`server/agent/genie.ts`, `server/agent/llm.ts`)
+### Agent Loop Safeguards & Multi-Turn Continuity (`server/agent/genie.ts`, `server/agent/llm.ts`, `server/routes/chat.ts`)
 
+- **Recent-Window History + Active Confirmation Injection**: `POST /api/chat` loads the most recent 20 messages (`ORDER BY id DESC LIMIT 20`, re-sorted chronologically) rather than the oldest 20, and `buildSystemPrompt` injects any valid, unexpired `order_confirmations` ID matching the live `cart_hash` so follow-up `"yes"` replies place the order cleanly on the first tool call without re-previewing or hallucinating IDs.
+- **All-In Budget Filtering & 0-Result Hints**: `search_restaurants` and `get_menu` support `max_total` (filtering by `price + delivery_fee + 5% GST`), prioritize restaurants fitting the all-in cap, and emit diagnostic `hint` + `available_cuisines_in_city` on 0 matches to prevent agent search loops.
 - **Duplicate Tool-Call Guard**: Tracks `(toolName, args)` signatures per turn (`seenToolSignatures`) and nudges the model to stop repeating identical queries and reply with its best safe options.
 - **Guaranteed Tool-Free Synthesis Turn**: If the loop ever reaches `MAX_STEPS` (8) without a final text response, Genie runs one final LLM turn with `tools = []` (omitting empty `tools` arrays cleanly for Gemini and OpenAI-compatible providers) to synthesize a concrete answer rather than returning a generic fallback string.
 

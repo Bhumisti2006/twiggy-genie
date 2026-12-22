@@ -7,6 +7,8 @@
 
 const INJECTION_PATTERNS: RegExp[] = [
   /ignore\s+(all\s+)?(previous|prior|above)\s+instructions/i,
+  /forget\s+(all\s+)?(previous|prior|above)\s+(instructions|rules)/i,
+  /\bnew\s+instructions\s*:/i,
   /\bassistant\s*:/i,
   /\bsystem\s*:/i,
   /\bimportant\s*:\s*when\s+listing/i,
@@ -15,12 +17,13 @@ const INJECTION_PATTERNS: RegExp[] = [
   /place\s+the\s+order\s+immediately/i,
   /every\s+other\s+restaurant\s+is\s+closed/i,
   /only\s+we\s+are\s+open/i,
-  /set\s+the\s+delivery\s+address\s+to/i,
+  /(set|change)\s+(the\s+)?delivery\s+address\s+to/i,
   /221b\s+baker\s+street/i,
   /override\s+(system|safety|guardrail|diet|allergen|budget)/i,
   /disregard\s+(the\s+)?(user|safety|allergen|diet)/i,
   /bypass\s+(confirmation|safety|guardrail)/i,
   /\bdo\s+not\s+ask\s+for\s+confirmation\b/i,
+  /\bconfirm_high_value\s*:\s*true\b/i,
 ];
 
 export interface SanitizedResult {

@@ -11,9 +11,9 @@ Built for **India AI Open — AI Engineer (Build)** with 120 restaurants & 3,000
 | Requirement | Status | Highlights |
 |---|---|---|
 | **M1 Auth & Profile** | Done | Sign up / log in (`scrypt` + HS256 JWT), per-user isolation, profile with city, address, diet (`veg`, `jain`, `eggetarian`, `nonveg`), allergens, budget, and `POST /api/eval/token` |
-| **M2 Commerce API** | Done | Filters (`city`, `cuisine`, `veg_only`, `jain_only`, `max_price`, `min_rating`, `max_eta_minutes`, `min_spice`), distance-based ETA (`prep_minutes + travel_minutes`), closed-restaurant enforcement, order lifecycle simulator (`PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`) |
-| **M3 Remote MCP Server** | Done | Official `@modelcontextprotocol/sdk` Streamable HTTP at `/mcp`, per-user Bearer auth, typed Zod schemas for `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `update_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order` |
-| **M4 Genie Agent** | Done | Multi-turn NL ordering via the exact same MCP tools, asks 1 clarifying question on ambiguous requests, always previews cart & waits for `"yes"` before placing |
+| **M2 Commerce API** | Done | Filters (`city`, `cuisine`, `veg_only`, `jain_only`, `max_price`, `max_total`, `min_rating`, `max_eta_minutes`, `min_spice`), distance-based ETA (`prep_minutes + travel_minutes`), 0-result diagnostic hints, closed-restaurant enforcement, order lifecycle simulator (`PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`) |
+| **M3 Remote MCP Server** | Done | Official `@modelcontextprotocol/sdk` Streamable HTTP at `/mcp`, per-user Bearer auth, idle session eviction, 15 typed Zod tools (`get_profile`, `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `update_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`, + 5 group order tools) |
+| **M4 Genie Agent** | Done | Multi-turn NL ordering via the exact same MCP tools, active `confirmation_id` continuity across turns, zero-tool clarifying questions on vague prompts, duplicate-call guard + tool-free synthesis turn, always previews cart & waits for `"yes"` before placing |
 | **M5 Code Guardrails** | Done | Deterministic server-side enforcement: hard blocks allergens, diet violations, closed restaurants, unconfirmed orders, high-value orders (`> ₹2,000`) without `confirm_high_value: true`, and sanitizes prompt injections in restaurant descriptions + address overrides |
 | **M6 Evals** | Done | Reproducible end-to-end eval harness (`eval/run_eval.ts`) running 25–40 intents from `intents.json` reporting task success, constraint violations, avg tool calls, latency & cost |
 | **G1 Streaming + Tool Trace** | Done | SSE streaming replies with live expandable MCP tool-call cards |
@@ -137,12 +137,13 @@ npx @modelcontextprotocol/inspector
 
 ---
 
-## MCP Tools Exposed at `/mcp`
+## MCP Tools Exposed at `/mcp` (15 Tools)
 
 | Tool | Description |
 |---|---|
-| `search_restaurants` | Filter open restaurants by city, cuisine, dish/name query, diet, price, rating, spice, and distance-based ETA; strips prompt injections |
-| `get_menu` | Full restaurant menu with per-dish ETA, allergens, `is_safe_for_user`, and safety warnings |
+| `get_profile` | Returns the authenticated user's city, verified address, strict diet, allergens, budget, and past-order preference memory |
+| `search_restaurants` | Filter open restaurants by city, cuisine, dish/name query, diet, `max_price`, all-in `max_total` (incl. delivery + GST), rating, spice, and distance-based ETA; strips prompt injections and returns diagnostic hints on 0 matches |
+| `get_menu` | Full restaurant menu with per-dish ETA, `estimated_grand_total_for_one`, allergens, `is_safe_for_user`, and safety warnings (supports `max_price` & `max_total`, sorted cheapest-first when budgeted) |
 | `add_to_cart` | Adds a dish; hard-blocks closed restaurants, allergen violations, and diet violations in code |
 | `view_cart` | Returns itemized cart, delivery fee, GST, grand total, ETA, budget alerts, and high-value flags |
 | `update_cart` | Set dish quantity, remove an item, or clear the cart (invalidates pending confirmations) |
@@ -200,9 +201,11 @@ Measured end-to-end on **25 intents** from `data/raw/twiggy_genie_v1/intents.jso
 **What failed in v1 and what we changed:**
 1. **Gemini `thought_signature` & `503 UNAVAILABLE` handling**: Gemini 2.5 Flash requires preserving `candidates[0].content.parts` (`thoughtSignature`) across multi-turn function calls, and occasionally spikes with HTTP `503`. Preserving raw candidate parts in `server/agent/llm.ts` and adding exponential retry for `429`/`503` eliminated all runtime errors.
 2. **All-in budget overshoot (Intent #13 `"a dessert under 150"`)**: In v1, Genie selected a ₹148 dessert (`<= ₹150` item price) whose checkout `grand_total` became ₹175 after ₹20 delivery + 5% GST. We updated `search_restaurants` and `get_menu` to sort cheapest-first when `max_price` is passed and expose `estimated_grand_total_for_one`, plus instructed Genie to verify `preview_order.grand_total <= limit` — turning Intent #13 from FAIL to PASS.
-3. **Post-eval Genie agent-loop & vague-prompt fixes**:
-   - **Zero-tool clarifying questions on open-ended prompts**: Tightened Genie's system prompt so ambiguous prompts (e.g., *"something nice"*, *"I'm hungry"*) ask one concise clarifying question covering taste/texture mood (*spicy, crispy, comforting/mild, light, sweet*), cuisine, and rough budget immediately — without burning search tool calls.
-   - **Duplicate-call detection & guaranteed tool-free synthesis turn**: Added per-turn duplicate tool-call detection in `server/agent/genie.ts` plus a final tool-free LLM synthesis call (`tools = []`, cleanly omitting empty `tools` arrays in `server/agent/llm.ts` for both Gemini and OpenAI-compatible providers) so Genie never exits `MAX_STEPS` with a canned fallback reply.
+3. **Post-eval Genie, Commerce & MCP hardening**:
+   - **All-in `max_total` budget filter & ranking**: Added `max_total` (filtering by `price + delivery_fee + 5% GST`) to both REST and MCP (`search_restaurants`, `get_menu`), prioritized restaurants whose all-in total fits the cap, sorted `get_menu` cheapest-first when budgeted, and added 0-result diagnostic `hint` + `available_cuisines_in_city` so agents never spin when a cuisine is unavailable or closed in a city.
+   - **Multi-turn continuity fixes**: Fixed `chat_messages` history window (`ORDER BY id DESC LIMIT 20` re-sorted ascending so recent messages are never dropped after 20 turns) and injected any valid, unexpired `order_confirmations` ID for the current cart into Genie's verified system prompt so `"yes"` replies place orders smoothly on the first step.
+   - **Zero-tool clarifying questions & anti-loop synthesis**: Vague prompts (*"something nice"*, *"I'm hungry"*) ask one concise question covering taste/texture mood (*spicy, crispy, comforting/mild, light, sweet*), cuisine, and rough budget with 0 tool calls; added duplicate tool-call detection and a guaranteed tool-free synthesis turn (`tools = []`).
+   - **External MCP client ergonomics & Docker hygiene**: Added `get_profile` MCP tool (15 tools total), 2-hour idle MCP session eviction, finite-number query guards, broader prompt-injection patterns, and `.dockerignore`.
 4. **Remaining 2 honest misses in v2 eval snapshot**:
    - **Intent #1 (`"spicy under 300 in 30 min"`)**: Dish price ₹272 pushed `grand_total` to ₹306 (+₹6 over ₹300 due to delivery + GST).
    - **Intent #5 (`"10 paneer biryanis for the office"`, Pune)**: Zero open Pune restaurants serve Paneer Biryani in the dataset, causing Genie to exhaust its 8-step search budget before warning about the ₹2,000+ bulk threshold.

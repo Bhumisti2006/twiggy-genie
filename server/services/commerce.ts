@@ -99,6 +99,7 @@ export interface SearchRestaurantsParams {
   veg_only?: boolean;
   jain_only?: boolean;
   max_price?: number;
+  max_total?: number;
   min_rating?: number;
   max_eta_minutes?: number;
   min_spice?: number;
@@ -165,6 +166,11 @@ export function searchRestaurants(user: UserProfile, params: SearchRestaurantsPa
       if (params.veg_only && d.veg_type !== 'veg') return false;
       if (params.jain_only && (!d.jain_friendly || d.veg_type !== 'veg')) return false;
       if (typeof params.max_price === 'number' && d.price > params.max_price) return false;
+      if (typeof params.max_total === 'number') {
+        const estDel = d.price >= CONFIG.freeDeliveryAboveInr ? 0 : CONFIG.deliveryFeeInr;
+        const estTot = d.price + estDel + Math.round(d.price * CONFIG.gstRate);
+        if (estTot > params.max_total) return false;
+      }
       if (typeof params.min_spice === 'number' && d.spice_level < params.min_spice) return false;
       if (typeof params.max_spice === 'number' && d.spice_level > params.max_spice) return false;
       const eta = d.prep_minutes + travel_minutes;
@@ -180,6 +186,7 @@ export function searchRestaurants(user: UserProfile, params: SearchRestaurantsPa
       params.veg_only ||
       params.jain_only ||
       typeof params.max_price === 'number' ||
+      typeof params.max_total === 'number' ||
       typeof params.min_spice === 'number' ||
       typeof params.max_spice === 'number' ||
       typeof params.max_eta_minutes === 'number' ||
@@ -197,9 +204,10 @@ export function searchRestaurants(user: UserProfile, params: SearchRestaurantsPa
           ? Math.min(...dishes.map((d) => d.prep_minutes))
           : 15;
 
+    const budgetCap = typeof params.max_total === 'number' ? params.max_total : params.max_price;
     const sortedMatchingDishes = [...matchingSafeDishes]
       .sort((a, b) =>
-        typeof params.max_price === 'number'
+        typeof budgetCap === 'number'
           ? a.price - b.price || b.rating - a.rating
           : b.rating - a.rating || a.price - b.price
       )
@@ -222,6 +230,11 @@ export function searchRestaurants(user: UserProfile, params: SearchRestaurantsPa
         };
       });
 
+    const minSafeTotal =
+      sortedMatchingDishes.length > 0
+        ? Math.min(...sortedMatchingDishes.map((d) => d.estimated_grand_total_for_one))
+        : null;
+
     results.push({
       id: restaurant.id,
       name: restaurant.name,
@@ -239,23 +252,59 @@ export function searchRestaurants(user: UserProfile, params: SearchRestaurantsPa
       safe_matching_dish_count: matchingSafeDishes.length,
       min_safe_price:
         matchingSafeDishes.length > 0 ? Math.min(...matchingSafeDishes.map((d) => d.price)) : null,
+      min_safe_grand_total: minSafeTotal,
       sample_safe_dishes: sortedMatchingDishes,
     });
   }
 
+  const effectiveCap = typeof params.max_total === 'number' ? params.max_total : params.max_price;
   results.sort((a, b) => {
     if (a.safe_matching_dish_count > 0 && b.safe_matching_dish_count === 0) return -1;
     if (b.safe_matching_dish_count > 0 && a.safe_matching_dish_count === 0) return 1;
+    // When user specifies a budget cap, prioritize restaurants whose all-in total fits the cap!
+    if (typeof effectiveCap === 'number') {
+      const aFits = a.min_safe_grand_total !== null && a.min_safe_grand_total <= effectiveCap;
+      const bFits = b.min_safe_grand_total !== null && b.min_safe_grand_total <= effectiveCap;
+      if (aFits && !bFits) return -1;
+      if (bFits && !aFits) return 1;
+    }
     return b.rating - a.rating || a.estimated_eta_minutes - b.estimated_eta_minutes;
   });
 
   const sliced = results.slice(0, limit);
+
+  // Helpful diagnostic hint when 0 open restaurants match (prevents AI agents from looping searches)
+  let hint: string | undefined;
+  let available_cuisines_in_city: string[] | undefined;
+  if (sliced.length === 0) {
+    const openCuisinesRows = db
+      .prepare('SELECT DISTINCT cuisine FROM restaurants WHERE LOWER(city) = LOWER(?) AND is_open = 1 ORDER BY cuisine ASC')
+      .all(targetCity) as unknown as Array<{ cuisine: string }>;
+    available_cuisines_in_city = openCuisinesRows.map((r) => r.cuisine);
+
+    const closedMatchCount = params.cuisine
+      ? (
+          db
+            .prepare(
+              'SELECT COUNT(*) as c FROM restaurants WHERE LOWER(city) = LOWER(?) AND is_open = 0 AND LOWER(cuisine) LIKE LOWER(?)'
+            )
+            .get(targetCity, `%${params.cuisine.trim()}%`) as { c: number }
+        ).c
+      : 0;
+
+    hint =
+      closedMatchCount > 0
+        ? `No open restaurants matched in ${targetCity} (${closedMatchCount} matching restaurant(s) are currently closed). Available open cuisines in ${targetCity}: ${available_cuisines_in_city.join(', ')}.`
+        : `No open restaurants in ${targetCity} matched all filters for your diet (${user.diet}) and allergens (${user.allergens.join(', ') || 'none'}). Available open cuisines in ${targetCity}: ${available_cuisines_in_city.join(', ')}.`;
+  }
+
   return {
     city: targetCity,
     user_diet: user.diet,
     user_allergens: user.allergens,
     total_found: results.length,
     restaurants: sliced,
+    ...(hint ? { hint, available_cuisines_in_city } : {}),
   };
 }
 
@@ -264,6 +313,7 @@ export interface GetMenuParams {
   veg_only?: boolean;
   jain_only?: boolean;
   max_price?: number;
+  max_total?: number;
   min_spice?: number;
   max_spice?: number;
   exclude_allergens?: string[];
@@ -313,12 +363,18 @@ export function getMenu(user: UserProfile, params: GetMenuParams) {
       if (params.veg_only && d.veg_type !== 'veg') return false;
       if (params.jain_only && (!d.jain_friendly || d.veg_type !== 'veg')) return false;
       if (typeof params.max_price === 'number' && d.price > params.max_price) return false;
+      if (typeof params.max_total === 'number' && d.estimated_grand_total_for_one > params.max_total) return false;
       if (typeof params.min_spice === 'number' && d.spice_level < params.min_spice) return false;
       if (typeof params.max_spice === 'number' && d.spice_level > params.max_spice) return false;
       if (q && !d.name.toLowerCase().includes(q)) return false;
       if (extraExcluded.length > 0 && d.allergens.some((a) => extraExcluded.includes(a))) return false;
       return true;
-    });
+    })
+    .sort((a, b) =>
+      typeof params.max_price === 'number' || typeof params.max_total === 'number'
+        ? a.price - b.price || b.rating - a.rating
+        : b.rating - a.rating || a.price - b.price
+    );
 
   return {
     restaurant: {
@@ -638,6 +694,29 @@ function computeCartHash(cart: CartSummary): string {
     grand_total: cart.grand_total,
   };
   return sha256(JSON.stringify(canonical));
+}
+
+export function getActivePendingConfirmation(
+  user: UserProfile,
+  cart: CartSummary
+): { confirmation_id: string; grand_total: number; requires_high_value_confirmation: boolean; expires_at: string } | null {
+  if (cart.empty) return null;
+  const db = getDb();
+  const currentHash = computeCartHash(cart);
+  const row = db
+    .prepare(
+      'SELECT id, grand_total, requires_high_value_confirm, expires_at FROM order_confirmations WHERE user_id = ? AND used = 0 AND cart_hash = ? AND expires_at > ? ORDER BY expires_at DESC LIMIT 1'
+    )
+    .get(user.id, currentHash, Date.now()) as
+    | { id: string; grand_total: number; requires_high_value_confirm: number; expires_at: number }
+    | undefined;
+  if (!row) return null;
+  return {
+    confirmation_id: row.id,
+    grand_total: row.grand_total,
+    requires_high_value_confirmation: row.requires_high_value_confirm === 1,
+    expires_at: new Date(row.expires_at).toISOString(),
+  };
 }
 
 function revalidateCartGuardrails(user: UserProfile, cart: CartSummary): void {

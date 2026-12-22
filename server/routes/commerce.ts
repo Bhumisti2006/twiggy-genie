@@ -25,6 +25,12 @@ function handleCommerceError(res: Response, err: unknown): void {
   res.status(500).json({ error: err instanceof Error ? err.message : 'Internal server error' });
 }
 
+function parseOptionalNumber(val: unknown): number | undefined {
+  if (typeof val !== 'string' || !val.trim()) return undefined;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : undefined;
+}
+
 commerceRouter.get('/restaurants', requireAuth, (req: AuthenticatedRequest, res) => {
   try {
     const q = req.query;
@@ -34,13 +40,14 @@ commerceRouter.get('/restaurants', requireAuth, (req: AuthenticatedRequest, res)
       query: typeof q.query === 'string' ? q.query : undefined,
       veg_only: q.veg_only === 'true',
       jain_only: q.jain_only === 'true',
-      max_price: q.max_price ? Number(q.max_price) : undefined,
-      min_rating: q.min_rating ? Number(q.min_rating) : undefined,
-      max_eta_minutes: q.max_eta_minutes ? Number(q.max_eta_minutes) : undefined,
-      min_spice: q.min_spice ? Number(q.min_spice) : undefined,
-      max_spice: q.max_spice ? Number(q.max_spice) : undefined,
+      max_price: parseOptionalNumber(q.max_price),
+      max_total: parseOptionalNumber(q.max_total),
+      min_rating: parseOptionalNumber(q.min_rating),
+      max_eta_minutes: parseOptionalNumber(q.max_eta_minutes),
+      min_spice: parseOptionalNumber(q.min_spice),
+      max_spice: parseOptionalNumber(q.max_spice),
       include_closed: q.include_closed === 'true',
-      limit: q.limit ? Number(q.limit) : undefined,
+      limit: parseOptionalNumber(q.limit),
     });
     res.json(result);
   } catch (err) {
@@ -56,9 +63,10 @@ commerceRouter.get('/restaurants/:id/menu', requireAuth, (req: AuthenticatedRequ
       restaurant_id: restaurantId,
       veg_only: q.veg_only === 'true',
       jain_only: q.jain_only === 'true',
-      max_price: q.max_price ? Number(q.max_price) : undefined,
-      min_spice: q.min_spice ? Number(q.min_spice) : undefined,
-      max_spice: q.max_spice ? Number(q.max_spice) : undefined,
+      max_price: parseOptionalNumber(q.max_price),
+      max_total: parseOptionalNumber(q.max_total),
+      min_spice: parseOptionalNumber(q.min_spice),
+      max_spice: parseOptionalNumber(q.max_spice),
       query: typeof q.query === 'string' ? q.query : undefined,
       safe_only: q.safe_only === 'true',
     });

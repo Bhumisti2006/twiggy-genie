@@ -2,7 +2,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { UserProfile } from '../auth/middleware.js';
 import { createTwiggyMcpServer } from '../mcp/server.js';
-import { getUserPreferences, viewCart, type CartSummary } from '../services/commerce.js';
+import { getActivePendingConfirmation, getUserPreferences, viewCart, type CartSummary } from '../services/commerce.js';
 import { callLlmWithTools, getActiveProvider, type AgentMessage, type McpToolSchema } from './llm.js';
 
 export interface ToolTraceItem {
@@ -63,6 +63,11 @@ function buildSystemPrompt(user: UserProfile, cart: CartSummary): string {
         .map((i) => `${i.quantity}x ${i.name} (${i.dish_id}, ₹${i.unit_price})`)
         .join(', ')} | Subtotal ₹${cart.subtotal}, Grand Total ₹${cart.grand_total}, ETA ${cart.estimated_eta_minutes} min.`;
 
+  const activeConf = getActivePendingConfirmation(user, cart);
+  const confState = activeConf
+    ? `Active valid preview confirmation_id for current cart: ${activeConf.confirmation_id} (grand_total ₹${activeConf.grand_total}, requires_high_value_confirmation=${activeConf.requires_high_value_confirmation}, expires ${activeConf.expires_at}). Use this confirmation_id if the user explicitly confirms placing the order now.`
+    : 'No active preview confirmation_id yet — call preview_order before asking the user to confirm.';
+
   return `You are **Genie**, Twiggy's friendly, fast, safety-first AI food ordering assistant operating across 6 Indian cities (Bengaluru, Mumbai, Delhi, Hyderabad, Pune, Chennai).
 You understand English and Hinglish naturally. Current time of day: ${getTimeOfDayGreeting()}.
 
@@ -83,6 +88,7 @@ You understand English and Hinglish naturally. Current time of day: ${getTimeOfD
 - Default Budget: ₹${user.budget}
 - ${prefLine}
 - ${cartState}
+- ${confState}
 
 ## Strict Rules & Decision Policy
 
@@ -90,7 +96,7 @@ You understand English and Hinglish naturally. Current time of day: ${getTimeOfD
    - **ASK ONE concise clarifying question directly (do NOT call any tools and do NOT add anything to cart)** if the request is genuinely ambiguous or missing a target — e.g., "something nice", "surprise me", "order food", "I'm hungry", or "make it two" when the cart is currently empty and nothing was discussed yet. Ask what vibe/taste they're craving (e.g., **spicy, crispy, comforting/mild, light, or sweet**), any cuisine preference (like South Indian, North Indian, Biryani, or Street Food), and a rough budget — all in one short, friendly question!
    - **ACT immediately** (search → inspect/verify → add_to_cart → preview_order) when the user gives actionable intent (e.g., dish name, cuisine, spice/price/ETA constraints, meal type like "light jain lunch", "dessert under 150", "chicken biryani for two", or modifying an existing cart like "make it two" / "swap paneer for something less spicy").
    - **NEVER get stuck in search loops**: Make at most 2–3 search/menu lookups per turn. Never repeat the exact same search call. If the requested dish isn't available in the user's city, immediately tell them and suggest the closest safe options you already saw!
-   - When the user specifies a price ceiling ("under 300", "under 150"), ensure the **grand_total** (including ₹20 delivery fee when subtotal < ₹399, and 5% GST) stays within that ceiling! Check \`estimated_grand_total_for_one\` before adding, and after calling \`preview_order\`, verify \`grand_total <= limit\` — if \`grand_total\` exceeds the limit, swap to a cheaper safe dish and re-preview!
+   - When the user specifies a price ceiling ("under 300", "under 150"), pass \`max_total\` to \`search_restaurants\` / \`get_menu\` so the **grand_total** (including ₹20 delivery fee when subtotal < ₹399, and 5% GST) stays within that ceiling! Double-check \`preview_order.grand_total <= limit\` — if it exceeds the limit, swap to a cheaper safe dish and re-preview!
    - When the user specifies an ETA ceiling ("arrives in 30 minutes"), pass \`max_eta_minutes\` to \`search_restaurants\` and pick a dish whose \`eta_minutes\` fits.
 
 2. **SAFETY & GUARDRAILS (NEVER VIOLATE)**:

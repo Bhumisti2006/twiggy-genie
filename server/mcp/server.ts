@@ -10,6 +10,7 @@ import {
   cancelOrder,
   CommerceError,
   getMenu,
+  getUserPreferences,
   placeOrder,
   previewOrder,
   searchRestaurants,
@@ -79,15 +80,30 @@ export function createTwiggyMcpServer(userId: string): McpServer {
   };
 
   server.tool(
+    'get_profile',
+    'Get the authenticated user profile (city, verified delivery address, strict diet, allergens, default budget, and past-order preference memory).',
+    {},
+    async () => {
+      try {
+        const user = requireFreshUser();
+        return okResult({ user, preferences: getUserPreferences(user) });
+      } catch (err) {
+        return errResult(err);
+      }
+    }
+  );
+
+  server.tool(
     'search_restaurants',
-    'Search Twiggy restaurants by city, cuisine, dish/name query, diet, price, rating, and delivery ETA. Closed restaurants are excluded by default and all descriptions are sanitized against prompt injection.',
+    'Search Twiggy restaurants by city, cuisine, dish/name query, diet, price, all-in total, rating, and delivery ETA. Closed restaurants are excluded by default and all descriptions are sanitized against prompt injection.',
     {
       city: z.string().optional().describe('City name (defaults to user profile city: Bengaluru, Mumbai, Delhi, Hyderabad, Pune, Chennai)'),
       cuisine: z.string().optional().describe('Cuisine filter, e.g. South Indian, North Indian, Biryani, Chinese, Desserts, Healthy, Street Food, Seafood'),
       query: z.string().optional().describe('Search text matching restaurant name, ID (e.g. R001), cuisine, or safe dish name'),
       veg_only: z.boolean().optional().describe('Only include restaurants with vegetarian dishes'),
       jain_only: z.boolean().optional().describe('Only include restaurants with Jain-friendly dishes'),
-      max_price: z.number().positive().optional().describe('Maximum dish price in INR'),
+      max_price: z.number().positive().optional().describe('Maximum menu dish price in INR'),
+      max_total: z.number().positive().optional().describe('Maximum all-in checkout grand total in INR (including delivery fee + 5% GST) for 1 dish'),
       min_rating: z.number().min(1).max(5).optional().describe('Minimum restaurant rating (1-5)'),
       max_eta_minutes: z.number().positive().optional().describe('Maximum delivery ETA in minutes (prep + travel)'),
       min_spice: z.number().int().min(1).max(5).optional().describe('Minimum dish spice level (1-5; spicy is >= 3)'),
@@ -111,7 +127,8 @@ export function createTwiggyMcpServer(userId: string): McpServer {
       restaurant_id: z.string().min(1).describe('Restaurant ID, e.g. R001'),
       veg_only: z.boolean().optional().describe('Filter to vegetarian dishes only'),
       jain_only: z.boolean().optional().describe('Filter to Jain-friendly dishes only'),
-      max_price: z.number().positive().optional().describe('Filter dishes up to this price in INR'),
+      max_price: z.number().positive().optional().describe('Filter dishes up to this menu price in INR'),
+      max_total: z.number().positive().optional().describe('Filter dishes whose all-in checkout total (with delivery + 5% GST) fits this INR cap'),
       min_spice: z.number().int().min(1).max(5).optional().describe('Minimum spice level (1-5)'),
       max_spice: z.number().int().min(1).max(5).optional().describe('Maximum spice level (1-5)'),
       exclude_allergens: z.array(z.string()).optional().describe('Additional allergens to exclude'),
@@ -339,9 +356,22 @@ interface McpSession {
   server: McpServer;
   userId: string;
   createdAt: number;
+  lastActiveAt: number;
 }
 
 const sessions = new Map<string, McpSession>();
+const MCP_SESSION_IDLE_TTL_MS = 2 * 60 * 60 * 1000;
+
+function evictIdleMcpSessions(): void {
+  const cutoff = Date.now() - MCP_SESSION_IDLE_TTL_MS;
+  for (const [sid, s] of sessions.entries()) {
+    if (s.lastActiveAt < cutoff) {
+      s.transport.close().catch(() => {});
+      s.server.close().catch(() => {});
+      sessions.delete(sid);
+    }
+  }
+}
 
 export function clearMcpSessions(): void {
   for (const s of sessions.values()) {
@@ -377,20 +407,24 @@ export async function handleMcpRequest(req: Request, res: Response): Promise<voi
           });
           return;
         }
+        session.lastActiveAt = Date.now();
         await session.transport.handleRequest(req, res, req.body);
         return;
       }
 
       if (!sessionId && isInitializeRequest(req.body)) {
+        evictIdleMcpSessions();
         const mcpServer = createTwiggyMcpServer(user.id);
         const transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: () => crypto.randomUUID(),
           onsessioninitialized: (sid) => {
+            const now = Date.now();
             sessions.set(sid, {
               transport,
               server: mcpServer,
               userId: user.id,
-              createdAt: Date.now(),
+              createdAt: now,
+              lastActiveAt: now,
             });
           },
         });

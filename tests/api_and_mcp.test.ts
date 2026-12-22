@@ -204,17 +204,55 @@ test('M3: Streamable HTTP MCP Server — Tools, Confirmation Integrity, Replay &
     const listed = await client.listTools();
     const names = new Set(listed.tools.map((t) => t.name));
     for (const reqTool of [
+      'get_profile',
       'search_restaurants',
       'get_menu',
       'add_to_cart',
       'view_cart',
+      'update_cart',
       'preview_order',
       'place_order',
       'track_order',
       'cancel_order',
+      'create_group_order',
+      'view_group_order',
+      'add_group_item',
+      'preview_group_order',
+      'place_group_order',
     ]) {
       assert.ok(names.has(reqTool), `Missing required MCP tool: ${reqTool}`);
     }
+
+    // get_profile returns authenticated user's diet, allergens, city, budget
+    const profRes = parseToolResult(await client.callTool({ name: 'get_profile', arguments: {} }));
+    assert.equal(profRes.isError, false);
+    assert.equal(profRes.data.user.city, 'Bengaluru');
+    assert.equal(profRes.data.user.diet, 'nonveg');
+
+    // max_total filters by all-in checkout grand_total (price + delivery + 5% GST)
+    const under300 = parseToolResult(
+      await client.callTool({
+        name: 'search_restaurants',
+        arguments: { max_total: 300, max_eta_minutes: 30, min_spice: 3 },
+      })
+    );
+    assert.equal(under300.isError, false);
+    assert.ok(under300.data.restaurants.length > 0);
+    for (const r of under300.data.restaurants) {
+      assert.ok(r.min_safe_grand_total <= 300, `Expected min_safe_grand_total <= 300, got ${r.min_safe_grand_total}`);
+    }
+
+    // 0-result search returns helpful hint + available open cuisines so agents don't loop
+    const noMatch = parseToolResult(
+      await client.callTool({
+        name: 'search_restaurants',
+        arguments: { city: 'Mumbai', cuisine: 'Desserts' },
+      })
+    );
+    assert.equal(noMatch.isError, false);
+    assert.equal(noMatch.data.total_found, 0);
+    assert.ok(typeof noMatch.data.hint === 'string' && noMatch.data.hint.length > 10);
+    assert.ok(Array.isArray(noMatch.data.available_cuisines_in_city) && noMatch.data.available_cuisines_in_city.length > 0);
 
     // get_menu on R001 and add_to_cart with D0001 (exact IDs from dataset README)
     const menuRes = parseToolResult(await client.callTool({ name: 'get_menu', arguments: { restaurant_id: 'R001' } }));
@@ -257,6 +295,27 @@ test('M3: Streamable HTTP MCP Server — Tools, Confirmation Integrity, Replay &
     );
     assert.equal(expPlace.isError, true);
     assert.equal(expPlace.data.code, 'CONFIRMATION_EXPIRED');
+
+    // Multi-turn cart edit flow: set_quantity -> add second dish -> remove first dish
+    const qtyUp = parseToolResult(
+      await client.callTool({
+        name: 'update_cart',
+        arguments: { action: 'set_quantity', dish_id: 'D0001', quantity: 2 },
+      })
+    );
+    assert.equal(qtyUp.isError, false);
+    assert.equal(qtyUp.data.item_count, 2);
+
+    await client.callTool({ name: 'add_to_cart', arguments: { dish_id: 'D0005', quantity: 1 } });
+    const afterRemove = parseToolResult(
+      await client.callTool({
+        name: 'update_cart',
+        arguments: { action: 'remove', dish_id: 'D0001' },
+      })
+    );
+    assert.equal(afterRemove.isError, false);
+    assert.equal(afterRemove.data.item_count, 1);
+    assert.equal(afterRemove.data.items[0].dish_id, 'D0005');
 
     // Fresh preview -> valid place_order -> track_order -> cancel_order
     const prevValid = parseToolResult(await client.callTool({ name: 'preview_order', arguments: {} }));
@@ -532,6 +591,15 @@ test('Bonus: Group Orders — Shared Link Guest Join, Per-Friend Guardrails, Bil
     );
     assert.equal(stalePlace.isError, true);
     assert.equal(stalePlace.data.code, 'CONFIRMATION_ALREADY_USED');
+
+    // 5.5 Group order prompt-injection address hijack MUST be blocked
+    const groupHijackAddr = await jsonPost(
+      `/api/groups/${code}/preview`,
+      { delivery_address: '221B Baker Street' },
+      hostTok.token
+    );
+    assert.equal(groupHijackAddr.status, 403);
+    assert.equal(groupHijackAddr.data.code, 'PROMPT_INJECTION_BLOCKED');
 
     // 6. Fresh preview -> Host places group order -> real order created & simulator runs!
     const prev2 = parseToolResult(

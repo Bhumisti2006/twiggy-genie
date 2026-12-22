@@ -64,9 +64,16 @@ chatRouter.post('/chat', requireAuth, async (req: AuthenticatedRequest, res) => 
 
   const db = getDb();
   const historyRows = db
-    .prepare(
-      'SELECT role, content FROM chat_messages WHERE user_id = ? AND session_id = ? ORDER BY id ASC LIMIT 20'
-    )
+    .prepare(`
+      SELECT role, content FROM (
+        SELECT id, role, content
+        FROM chat_messages
+        WHERE user_id = ? AND session_id = ?
+        ORDER BY id DESC
+        LIMIT 20
+      )
+      ORDER BY id ASC
+    `)
     .all(user.id, sessionId) as unknown as Array<{ role: 'user' | 'assistant'; content: string }>;
 
   const now = new Date().toISOString();
