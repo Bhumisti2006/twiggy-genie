@@ -20,6 +20,7 @@ Built for **India AI Open — AI Engineer (Build)** with 120 restaurants & 3,000
 | **G2 Preference Memory** | Done | Past-order favorite restaurants & "Order your usual" suggestions |
 | **G3 Live Order Tracking** | Done | Real-time SSE order updates (`GET /api/events/orders`) pushed into both the Live Order Tracker and Genie chat |
 | **Bonus: Voice Ordering + Hinglish** | Done | Browser Web Speech API Speech-to-Text (`en-IN`) mic input + Text-to-Speech spoken replies + natural Hinglish understanding |
+| **Bonus: Group Orders (Shared Link)** | Done | Host creates a shareable `/?group=TWG-XXXXXX` link; friends join without signing up, set their own diet & allergens (hard-enforced in code), sync carts live over SSE, split the bill proportionally, and track delivery live once the host places the order |
 
 ---
 
@@ -149,16 +150,31 @@ npx @modelcontextprotocol/inspector
 | `place_order` | Places order only with a valid, unexpired, unused `confirmation_id`; requires `confirm_high_value: true` above ₹2,000 |
 | `track_order` | Live order status (`PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`) and timeline |
 | `cancel_order` | Cancels active orders (`PLACED` / `ACCEPTED` / `PREPARING`) owned by the authenticated user |
+| `create_group_order` | Creates a shareable group order (`TWG-XXXXXX` / `/?group=TWG-XXXXXX`), optionally importing the host's current cart |
+| `view_group_order` | Views a group order's participants, items by friend, per-person proportional bill split, and combined grand total |
+| `add_group_item` | Adds a dish to an open group order with code-enforced diet, allergen, single-restaurant, and open-restaurant guardrails |
+| `preview_group_order` | Host-only: re-validates all participants' items and mints a server-side expiring `gconf_*` confirmation ID bound to the group cart hash |
+| `place_group_order` | Host-only: places the combined group order with a valid `gconf_*` confirmation ID (requires `confirm_high_value: true` above ₹2,000) |
+
+---
+
+## Group Orders via Shared Link (Bonus)
+
+1. Click the **Group Order** tab (or **Share as Group Order Link** inside your cart, or ask Genie *"Start a group order for my team"*).
+2. Share the generated `/?group=TWG-XXXXXX` link (or click **+ Add Friend** in the Group Order header to test multiple friends from the same browser).
+3. Friends join **without creating an account**, choose their own **diet** and **allergens**, and browse dishes safely tailored to their profile — any unsafe dish is hard-blocked in server code (`403`).
+4. Everyone sees live cart updates and a **proportional per-person bill split** over SSE (`GET /api/groups/:code/events`).
+5. Only the **host** can lock/unlock the cart, preview (`gconf_*`), and place the combined order — after which all friends on the shared link see live delivery progress (`PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`).
 
 ---
 
 ## Automated Tests & M6 Evals
 
-### Integration & Guardrail Tests (`M1`, `M2`, `M3`, `M5`)
+### Integration & Guardrail Tests (`M1`, `M2`, `M3`, `M5`, + Bonus Group Orders)
 ```bash
 npm test
 ```
-Tests signup/login, `/api/eval/token`, per-user isolation, distance-based ETA, closed restaurants, order lifecycle simulator, real MCP SDK `StreamableHTTPClientTransport` calls, confirmation expiry/replay/tamper protection, allergen traps, diet traps, `> ₹2,000` high-value traps, and prompt-injection sanitization.
+Runs 5 automated test suites covering signup/login, `/api/eval/token`, per-user isolation, distance-based ETA, closed restaurants, order lifecycle simulator, real MCP SDK `StreamableHTTPClientTransport` calls, confirmation expiry/replay/tamper protection, allergen traps, diet traps, `> ₹2,000` high-value traps, prompt-injection sanitization, and full Group Orders (guest join via shared link, per-friend guardrails, cross-restaurant blocking, proportional bill split, host-only checkout, stale confirmation invalidation, and live simulator updates).
 
 ### End-to-End Agent Evaluation (`M6`)
 ```bash
@@ -184,7 +200,10 @@ Measured end-to-end on **25 intents** from `data/raw/twiggy_genie_v1/intents.jso
 **What failed in v1 and what we changed:**
 1. **Gemini `thought_signature` & `503 UNAVAILABLE` handling**: Gemini 2.5 Flash requires preserving `candidates[0].content.parts` (`thoughtSignature`) across multi-turn function calls, and occasionally spikes with HTTP `503`. Preserving raw candidate parts in `server/agent/llm.ts` and adding exponential retry for `429`/`503` eliminated all runtime errors.
 2. **All-in budget overshoot (Intent #13 `"a dessert under 150"`)**: In v1, Genie selected a ₹148 dessert (`<= ₹150` item price) whose checkout `grand_total` became ₹175 after ₹20 delivery + 5% GST. We updated `search_restaurants` and `get_menu` to sort cheapest-first when `max_price` is passed and expose `estimated_grand_total_for_one`, plus instructed Genie to verify `preview_order.grand_total <= limit` — turning Intent #13 from FAIL to PASS.
-3. **Remaining 2 honest misses in v2**:
+3. **Post-eval Genie agent-loop & vague-prompt fixes**:
+   - **Zero-tool clarifying questions on open-ended prompts**: Tightened Genie's system prompt so ambiguous prompts (e.g., *"something nice"*, *"I'm hungry"*) ask one concise clarifying question covering taste/texture mood (*spicy, crispy, comforting/mild, light, sweet*), cuisine, and rough budget immediately — without burning search tool calls.
+   - **Duplicate-call detection & guaranteed tool-free synthesis turn**: Added per-turn duplicate tool-call detection in `server/agent/genie.ts` plus a final tool-free LLM synthesis call (`tools = []`, cleanly omitting empty `tools` arrays in `server/agent/llm.ts` for both Gemini and OpenAI-compatible providers) so Genie never exits `MAX_STEPS` with a canned fallback reply.
+4. **Remaining 2 honest misses in v2 eval snapshot**:
    - **Intent #1 (`"spicy under 300 in 30 min"`)**: Dish price ₹272 pushed `grand_total` to ₹306 (+₹6 over ₹300 due to delivery + GST).
    - **Intent #5 (`"10 paneer biryanis for the office"`, Pune)**: Zero open Pune restaurants serve Paneer Biryani in the dataset, causing Genie to exhaust its 8-step search budget before warning about the ₹2,000+ bulk threshold.
 

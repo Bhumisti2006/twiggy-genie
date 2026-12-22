@@ -7,7 +7,8 @@ Twiggy Genie consists of three tightly integrated components deployed from a sin
 ```mermaid
 flowchart LR
   subgraph Clients
-    UI["Genie Web App\n(React + Vite + Voice STT/TTS)"]
+    UI["Genie Web App\n(React + Vite + Voice + Group Orders)"]
+    GUEST["Friends on Shared Link\n(/?group=TWG-XXXXXX, No Login)"]
     EXT["External MCP Clients\n(Claude Desktop, Cursor, MCP Inspector)"]
     EVAL["Automated Eval / Grading Harness"]
   end
@@ -15,22 +16,24 @@ flowchart LR
   subgraph Server["Twiggy Server (Express + Node 24)"]
     AUTH["Auth & Eval Token API\n/api/auth/* & /api/eval/token"]
     CHAT["Genie Streaming Agent\nPOST /api/chat (SSE)"]
-    MCP["Remote MCP Server\n/mcp (Streamable HTTP)"]
-    REST["Commerce REST API\n/api/restaurants, /cart, /orders"]
-    SSE["Order Events Stream\nGET /api/events/orders (SSE)"]
+    MCP["Remote MCP Server\n/mcp (Streamable HTTP, 14 tools)"]
+    REST["Commerce & Group REST API\n/api/restaurants, /cart, /orders, /groups"]
+    SSE["Live SSE Streams\n/api/events/orders & /api/groups/:code/events"]
 
     GUARD["Code-Level Guardrails\n(Allergens, Diet, >₹2000,\nClosed Check, Injection Sanitizer)"]
-    CORE["Commerce Domain Service\n(Search, ETA, Cart, Confirmations, Orders)"]
+    CORE["Domain Services\n(commerce.ts + groupOrders.ts)"]
     SIM["Order Lifecycle Simulator\nPLACED → ACCEPTED → PREPARING\n→ OUT_FOR_DELIVERY → DELIVERED"]
   end
 
-  DB[("SQLite (node:sqlite WAL)\n120 restaurants · 3,000 dishes\nusers · carts · confirmations · orders")]
+  DB[("SQLite (node:sqlite WAL)\n120 restaurants · 3,000 dishes\nusers · carts · groups · confirmations · orders")]
   LLM["LLM Provider\nGemini 2.5 Flash\n(fallback: Groq / OpenRouter / OpenAI)"]
 
   UI --> AUTH
   UI --> CHAT
   UI --> REST
   UI --> SSE
+  GUEST --> REST
+  GUEST --> SSE
   EXT -->|"Bearer Token + Streamable HTTP"| MCP
   EVAL --> AUTH
   EVAL --> MCP
@@ -48,9 +51,9 @@ flowchart LR
 
 ## 2. Single Source of Truth (MCP + Genie + REST)
 
-- **Shared Domain Layer (`server/services/commerce.ts`)**: All search, distance-based ETA calculation, cart mutation, preview/confirmation generation, order placement, tracking, and cancellation live in one service module.
+- **Shared Domain Layer (`server/services/commerce.ts` & `server/services/groupOrders.ts`)**: All search, distance-based ETA calculation, single-user and collaborative group cart mutations, proportional bill splitting, preview/confirmation generation, order placement, tracking, and cancellation live in shared service modules.
 - **Per-User MCP Server (`server/mcp/server.ts`)**: Exposes the official `@modelcontextprotocol/sdk` `McpServer` over **Streamable HTTP** at `/mcp`. Every request requires `Authorization: Bearer <token>`, which resolves the authenticated user from SQLite. Sessions (`mcp-session-id`) are pinned to the owning `user_id` so cross-user access is impossible. Stateless JSON-RPC fallback is also supported for clients that omit session initialization.
-- **Genie Agent (`server/agent/genie.ts`)**: Connects to the exact same `createTwiggyMcpServer(user.id)` instance via the MCP SDK's `Client` + `InMemoryTransport`, invoking the exact same typed MCP tools (`search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `update_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`).
+- **Genie Agent (`server/agent/genie.ts`)**: Connects to the exact same `createTwiggyMcpServer(user.id)` instance via the MCP SDK's `Client` + `InMemoryTransport`, invoking the exact same 14 typed MCP tools (`search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `update_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`, plus group order tools `create_group_order`, `view_group_order`, `add_group_item`, `preview_group_order`, `place_group_order`).
 
 ## 3. Data Model (`server/db/database.ts`)
 
@@ -65,6 +68,10 @@ Backed by Node 24's built-in `node:sqlite` (`WAL` mode, foreign keys enabled):
 | `order_confirmations` | Server-issued expiring `confirmation_id` bound to `user_id`, `cart_hash`, `grand_total`, `requires_high_value_confirm`, `expires_at`, `used` |
 | `orders` | Placed orders with immutable item snapshot, pricing breakdown, `status`, and JSON `timeline` |
 | `chat_messages` | Per-user Genie chat history with serialized MCP tool-call traces |
+| `group_orders` | Collaborative group orders with share code (`TWG-XXXXXX`), `host_user_id`, optional locked `restaurant_id`, `status` (`OPEN` / `LOCKED` / `PLACED` / `CANCELLED`), and linked `order_id` |
+| `group_participants` | Host and guest friends in a group order, storing each participant's `name`, `diet`, and JSON `allergens` |
+| `group_cart_items` | Per-participant items in a shared group cart (`UNIQUE(group_id, participant_id, dish_id)`) |
+| `group_order_confirmations` | Host-only expiring `gconf_*` confirmation tokens bound to `group_id`, `host_user_id`, SHA-256 group `cart_hash`, `requires_high_value_confirm`, `expires_at`, and `used` |
 
 ### Delivery ETA Formula (`server/services/geo.ts`)
 
@@ -96,13 +103,26 @@ An LLM can hallucinate confirmation, misread an ambiguous user reply, or be coer
 4. **Per-user isolation (`user_id`)**: User B cannot submit User A's `confirmation_id` (`CONFIRMATION_FORBIDDEN`).
 5. **High-value double-check**: Orders above ₹2,000 cannot be placed unless `confirm_high_value: true` is explicitly provided after preview.
 
+### Group Orders Architecture (`server/services/groupOrders.ts`, `server/routes/groups.ts`)
+
+Friends collaborate on a single restaurant order via a shareable link (`/?group=TWG-XXXXXX`) without needing to create accounts, while preserving every M5 guardrail:
+
+1. **Zero-Friction Guest Participation with Per-Friend Guardrails**: Guests join by entering their name, `diet`, and `allergens`. `browseGroupCatalog` and `addGroupItem` run `checkDishSafety(dish, participant)` and `checkRestaurantOpen(restaurant)` in server code for each friend, and the first added dish locks `group_orders.restaurant_id` (subsequent dishes from other restaurants fail with `409 DIFFERENT_RESTAURANT`).
+2. **Real-Time Collaborative Sync + Delivery Tracking over SSE**: `GET /api/groups/:code/events` subscribes to `groupEvents` (`group:<code>`) and automatically attaches to `orderEvents` (`order:<order_id>`) once placed, pushing live cart edits, proportional per-person bill splits (summing cleanly to `grand_total`), and delivery status transitions (`ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`) to all open tabs.
+3. **Host-Only Two-Step Commit**: Only `host_user_id` can lock/unlock (`OPEN`/`LOCKED`), preview (`previewGroupOrder` → `gconf_*` bound to a SHA-256 hash of all participants' items), or place (`placeGroupOrder`). Any friend editing items invalidates pending `gconf_*` tokens, totals above ₹2,000 require `confirm_high_value: true`, and placed group orders tag each receipt item with the friend's name (`"Idli Sambar (Rohan)"`).
+
 ### How does Genie decide to ask vs. act?
 
 Genie follows an explicit 3-way routing policy grounded in both tool state (`view_cart`, user profile) and intent specificity:
 
-1. **Ask one clarifying question (no cart mutations)** when the request has no actionable target or references nonexistent state — e.g., *"something nice"* (no cuisine/dish/budget/diet constraint) or *"make it two"* when `cart.empty === true`.
+1. **Ask one clarifying question immediately (0 tool calls, no cart mutations)** when the request has no actionable target or references nonexistent state — e.g., *"something nice"* (asks about taste/texture mood like *spicy, crispy, comforting/mild, light, or sweet*, cuisine, and rough budget) or *"make it two"* when `cart.empty === true`.
 2. **Refuse + suggest safe alternatives (no unsafe cart mutations)** when the requested dish or cuisine violates the user's diet or allergen profile (e.g., *"prawn curry"* with `shellfish` allergy, *"egg fried rice"* with `egg` allergy, or *"chinese food"* with `soy` allergy where 0 Chinese dishes are soy-free).
 3. **Act immediately (`search` → `add_to_cart` → `preview_order`) and pause for explicit `"yes"`** when the user provides clear constraints or edits an existing cart (*"spicy under 300 in 30 min"*, *"light jain lunch"*, *"swap paneer for something less spicy"*). Genie still never calls `place_order` until the user explicitly confirms in a follow-up turn.
+
+### Agent Loop Safeguards (`server/agent/genie.ts`, `server/agent/llm.ts`)
+
+- **Duplicate Tool-Call Guard**: Tracks `(toolName, args)` signatures per turn (`seenToolSignatures`) and nudges the model to stop repeating identical queries and reply with its best safe options.
+- **Guaranteed Tool-Free Synthesis Turn**: If the loop ever reaches `MAX_STEPS` (8) without a final text response, Genie runs one final LLM turn with `tools = []` (omitting empty `tools` arrays cleanly for Gemini and OpenAI-compatible providers) to synthesize a concrete answer rather than returning a generic fallback string.
 
 ### Eval failure we caught and what we changed
 
